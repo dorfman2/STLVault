@@ -5,3 +5,7 @@ aiofiles>=23.1.0
 requests>=2.31.0
 starlette==0.38.5
 pydantic==2.12.5
+
+# Test-only dependencies
+hypothesis>=6.100.0
+pytest>=8.0.0

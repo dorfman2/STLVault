@@ -1,4 +1,6 @@
+import logging
 import os
+import threading
 import uuid
 import time
 import shutil
@@ -11,7 +13,7 @@ from fastapi import (
     Form,
     HTTPException,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 import json
 from pathlib import Path
@@ -20,15 +22,131 @@ from pydantic import BaseModel
 
 
 from importers import printables
+from scan.path_safety import ALLOWED_EXT_DEFAULT, resolve_safe_path
+from scan.registry import ScanAlreadyActiveError, ScanJobRegistry, ScanState
+from scan.worker import scan_worker
+
+logger = logging.getLogger(__name__)
 
 DB_PATH = os.getenv("DB_PATH", "data.db")
 UPLOAD_DIR = Path(os.getenv("FILE_STORAGE", "./app/uploads"))
 WEBUI_URL = os.getenv("WEBUI_URL", "http://localhost:8989")
+# Storage cap displayed on the UI. If STORAGE_TOTAL is unset or 0, the
+# endpoint reports the underlying filesystem's total size for UPLOAD_DIR.
+STORAGE_TOTAL: int = int(os.getenv("STORAGE_TOTAL", "0"))
+
+
+def _parse_allowed_exts(raw: Optional[str]) -> frozenset[str]:
+    """Parse the ``SCAN_ALLOWED_EXTS`` env var into a normalized allowlist.
+
+    The raw value is split on commas; each entry is stripped of surrounding
+    whitespace, lowercased, and ignored when empty. Entries that lack the
+    leading dot are defensively dot-prefixed so callers who set
+    ``SCAN_ALLOWED_EXTS=stl,3mf`` get the same behavior as
+    ``SCAN_ALLOWED_EXTS=.stl,.3mf``. When the input is falsy or yields no
+    entries after normalization, the function returns
+    :data:`ALLOWED_EXT_DEFAULT` so the scanner always has a sensible
+    allowlist (Requirement 12.2).
+
+    Args:
+        raw: Raw environment value, typically from
+            ``os.getenv("SCAN_ALLOWED_EXTS")``. May be ``None`` when the
+            variable is unset.
+
+    Returns:
+        A :class:`frozenset` of lowercased, dot-prefixed extension strings.
+        Never empty.
+    """
+    if not raw:
+        return ALLOWED_EXT_DEFAULT
+    parsed = {entry.strip().lower() for entry in raw.split(",") if entry.strip()}
+    normalized: frozenset[str] = frozenset(
+        (e if e.startswith(".") else f".{e}") for e in parsed
+    )
+    return normalized or ALLOWED_EXT_DEFAULT
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    """Parse a positive-integer environment variable with safe fallback.
+
+    Reads ``os.getenv(name)``. The function returns ``default`` when the
+    value is unset, blank, non-numeric, or less than 1, logging a warning
+    in the non-numeric and non-positive cases so misconfiguration is
+    discoverable in operations (Requirement 12.5).
+
+    Args:
+        name: Environment variable name to read.
+        default: Fallback value used when the env var is unset, empty,
+            non-numeric, or ``< 1``. MUST itself be ``>= 1``.
+
+    Returns:
+        The parsed integer when valid, else ``default``.
+    """
+    raw = os.getenv(name, "")
+    if not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid %s=%s; using default %d", name, raw, default)
+        return default
+    if val < 1:
+        logger.warning("Non-positive %s=%d; using default %d", name, val, default)
+        return default
+    return val
+
+
+SCAN_ALLOWED_EXTS: frozenset[str] = _parse_allowed_exts(os.getenv("SCAN_ALLOWED_EXTS"))
+SCAN_MAX_FILE_BYTES: int = _parse_positive_int_env("SCAN_MAX_FILE_BYTES", 524288000)
+SCAN_HASH_CHUNK_BYTES: int = _parse_positive_int_env("SCAN_HASH_CHUNK_BYTES", 1048576)
+SCAN_JOB_TTL_SECONDS: int = _parse_positive_int_env("SCAN_JOB_TTL_SECONDS", 3600)
+SCAN_MAX_EVENTS: int = _parse_positive_int_env("SCAN_MAX_EVENTS", 10000)
+
+_scan_registry: ScanJobRegistry = ScanJobRegistry(
+    max_events=SCAN_MAX_EVENTS,
+    ttl_seconds=SCAN_JOB_TTL_SECONDS,
+)
 
 
 class FolderData(BaseModel):
     name: str
     parentId: Union[str, None] = None
+
+
+class ScanStartRequest(BaseModel):
+    """Request body for ``POST /api/scan/start``.
+
+    Attributes:
+        targetParentFolderId: Existing folder id under which the on-disk
+            subtree will be mirrored, or ``None`` to mirror into the
+            library root. Validated against the ``folders`` table by the
+            endpoint handler (Requirement 1.3, 1.4).
+        subPath: Path relative to ``UPLOAD_DIR`` restricting the scan to a
+            subtree. Empty string means "scan the whole root". Validated
+            against path traversal by the endpoint handler (Requirement
+            1.5, 1.6).
+    """
+
+    targetParentFolderId: Optional[str] = None
+    subPath: str = ""
+
+
+class ScanStartResponse(BaseModel):
+    """Response body for ``POST /api/scan/start``.
+
+    Attributes:
+        jobId: Newly-created :class:`~scan.registry.ScanJob` id
+            (``uuid.uuid4().hex``) that the frontend uses to poll status
+            and to issue cancel requests.
+        state: Lifecycle state of the job at the moment the response was
+            constructed. Always :attr:`~scan.registry.ScanState.PENDING`
+            for a successful start, but typed as ``ScanState`` to allow
+            the same model to serialize any state the registry might
+            report in future extensions.
+    """
+
+    jobId: str
+    state: ScanState
 
 
 app = FastAPI(title="STLVault API")
@@ -45,6 +163,38 @@ def get_db_conn():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _ensure_hash_column(conn: sqlite3.Connection) -> None:
+    """Idempotently add ``models.hash`` and its lookup index.
+
+    Existing STLVault deployments pre-date the scan/import feature and do
+    not carry the ``hash`` column used for SHA-256 content dedup. This
+    helper inspects the current ``models`` schema via ``PRAGMA
+    table_info(models)`` and only runs ``ALTER TABLE`` when the column is
+    missing, so repeat calls on an already-migrated database are no-ops.
+    The ``idx_models_hash`` index is (re)created with ``IF NOT EXISTS`` so
+    that a partially-migrated database (column present, index missing) is
+    repaired as well.
+
+    Args:
+        conn: Open SQLite connection for the STLVault database. The
+            connection is left open; only the changes made by this helper
+            are committed.
+
+    Returns:
+        None.
+    """
+    cur = conn.cursor()
+    cur.execute("PRAGMA table_info(models)")
+    existing_columns = {row[1] for row in cur.fetchall()}
+    if "hash" not in existing_columns:
+        cur.execute("ALTER TABLE models ADD COLUMN hash TEXT")
+        logger.info("Added %s column to %s table", "hash", "models")
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_models_hash ON models(hash)"
+    )
+    conn.commit()
 
 
 def init_db():
@@ -87,6 +237,8 @@ def init_db():
         ]
         cur.executemany("INSERT INTO folders(id,name,parentId) VALUES (?,?,?)", seed)
         conn.commit()
+
+    _ensure_hash_column(conn)
 
     conn.close()
 
@@ -456,11 +608,24 @@ def replace_model_thumbnail(
 
 
 @app.get("/api/storage-stats")
-def storage_stats():
-    used = 0
+def storage_stats() -> Dict[str, int]:
+    """Return bytes used by uploaded files and the total storage capacity.
+
+    The ``used`` value is the sum of file sizes in ``UPLOAD_DIR``. The
+    ``total`` value comes from the ``STORAGE_TOTAL`` env var (in bytes) when
+    set and positive; otherwise it falls back to the total size of the
+    filesystem hosting ``UPLOAD_DIR``.
+
+    Returns:
+        Dict[str, int]: Mapping with ``used`` and ``total`` byte counts.
+    """
+    used: int = 0
     for fname in os.listdir(UPLOAD_DIR):
         used += os.path.getsize(os.path.join(UPLOAD_DIR, fname))
-    total = 5 * 1024 * 1024 * 1024
+    if STORAGE_TOTAL > 0:
+        total: int = STORAGE_TOTAL
+    else:
+        total = shutil.disk_usage(UPLOAD_DIR).total
     return {"used": used, "total": total}
 
 
@@ -545,6 +710,252 @@ def import_model_options(payload: dict):
         raise ValueError("URL is None")
     except Exception as e:
         raise e
+
+
+# --- Scan endpoints ---
+@app.post("/api/scan/start", status_code=202, response_model=ScanStartResponse)
+def start_scan(body: ScanStartRequest):
+    """Start a new scan job against ``UPLOAD_DIR``.
+
+    The endpoint validates the request body, admits the job into the
+    module-level :data:`_scan_registry`, and spawns a daemon worker
+    thread that runs :func:`scan.worker.scan_worker` to completion.
+
+    Validation order mirrors the design:
+
+    1. ``targetParentFolderId``: when non-``None``, MUST identify an
+       existing row in the ``folders`` table; otherwise the endpoint
+       returns ``HTTP 400`` (Requirements 1.3, 1.4).
+    2. ``subPath``: validated via :func:`resolve_safe_path` against the
+       resolved ``UPLOAD_DIR``; absolute paths, ``..`` traversal, and
+       symlinks escaping the root all return ``HTTP 400``
+       (Requirements 1.5, 1.6).
+    3. :meth:`ScanJobRegistry.create` enforces the single-active-job
+       invariant. :class:`ScanAlreadyActiveError` is translated into
+       ``HTTP 409`` with a JSON body carrying the existing active
+       job's id so the client can attach to the running scan
+       (Requirements 2.2, 9.1).
+    4. The worker thread is spawned as ``daemon=True`` so a server
+       shutdown does not hang on in-flight scans. If ``thread.start()``
+       itself raises, the freshly-created job is transitioned directly
+       to :attr:`ScanState.FAILED` with an explanatory ``error`` so the
+       client's next status poll sees the terminal state (Requirement
+       10.3).
+
+    Args:
+        body: Parsed :class:`ScanStartRequest` from the JSON request
+            body. Both fields are optional at the schema level; they
+            are revalidated here against the live ``folders`` table
+            and the upload root.
+
+    Returns:
+        :class:`ScanStartResponse` on success (HTTP 202) carrying the
+        newly-created job's id and state (``PENDING`` in the happy
+        path, ``FAILED`` when ``thread.start`` raised).
+
+        A :class:`fastapi.responses.JSONResponse` with status 409 and
+        body ``{"detail": "A scan is already running", "jobId": ...}``
+        when another job is currently active.
+
+    Raises:
+        HTTPException: ``400`` when ``targetParentFolderId`` does not
+            exist in ``folders`` or ``subPath`` fails path-safety
+            validation.
+    """
+    # Requirement 1.3, 1.4: validate targetParentFolderId exists (when non-null).
+    if body.targetParentFolderId is not None:
+        conn = get_db_conn()
+        try:
+            row = conn.execute(
+                "SELECT id FROM folders WHERE id = ? LIMIT 1",
+                (body.targetParentFolderId,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            logger.info(
+                "scan: start rejected; targetParentFolderId=%s not found",
+                body.targetParentFolderId,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="targetParentFolderId not found in folders",
+            )
+
+    # Requirement 1.5, 1.6: validate subPath against upload root via resolve_safe_path.
+    upload_dir_resolved: Path = UPLOAD_DIR.resolve()
+    try:
+        resolve_safe_path(body.subPath or "", upload_dir_resolved)
+    except ValueError:
+        logger.info(
+            "scan: start rejected; subPath=%s escapes upload root",
+            body.subPath,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="subPath escapes upload root",
+        )
+
+    # Requirement 1.2, 2.2: create the job; translate the single-active
+    # invariant violation into HTTP 409 with the existing active id.
+    try:
+        job = _scan_registry.create(body.targetParentFolderId, body.subPath or "")
+    except ScanAlreadyActiveError as exc:
+        existing_id: str = exc.args[0] if exc.args else ""
+        logger.info(
+            "scan: start rejected; active job %s already in flight", existing_id
+        )
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "A scan is already running",
+                "jobId": existing_id,
+            },
+        )
+
+    # Requirement 10.3: spawn worker; failure to start transitions the
+    # newly-created job to FAILED so status polls surface the terminal state.
+    thread: threading.Thread = threading.Thread(
+        target=scan_worker,
+        kwargs={
+            "registry": _scan_registry,
+            "job_id": job.id,
+            "db_path": DB_PATH,
+            "upload_dir": upload_dir_resolved,
+            "allowed_exts": SCAN_ALLOWED_EXTS,
+            "max_file_bytes": SCAN_MAX_FILE_BYTES,
+            "hash_chunk_bytes": SCAN_HASH_CHUNK_BYTES,
+        },
+        daemon=True,
+        name="scan-worker-%s" % job.id[:8],
+    )
+    try:
+        thread.start()
+    except Exception as exc:  # noqa: BLE001 (top-level boundary, logged)
+        logger.exception(
+            "scan: failed to start worker thread for job %s", job.id
+        )
+        _scan_registry.mark_terminal(
+            job.id,
+            ScanState.FAILED,
+            error=("Failed to start worker thread: %s" % exc)[:500],
+        )
+        current = _scan_registry.get(job.id)
+        current_state: ScanState = (
+            current.state if current is not None else ScanState.FAILED
+        )
+        return ScanStartResponse(jobId=job.id, state=current_state)
+
+    logger.info("scan: started worker thread for job %s", job.id)
+    return ScanStartResponse(jobId=job.id, state=job.state)
+
+
+@app.get("/api/scan/{job_id}/status")
+def get_scan_status(
+    job_id: str, sinceSeq: int = 0, limit: int = 500
+) -> Dict[str, Any]:
+    """Return a paginated status snapshot of a scan job.
+
+    Implements Requirement 8's read side. The endpoint opportunistically
+    prunes TTL-expired terminal jobs before resolving the request so a
+    status poll against an aged job deterministically returns
+    ``HTTP 404`` (Requirement 11.3) rather than stale data.
+
+    The response body is camelCase-only: the internal
+    :class:`~scan.registry.ScanStatusSnapshot` fields are translated
+    into ``jobId``, ``currentPath``, ``nextSeq``, ``skippedDuplicate``,
+    ``skippedInvalid``, and ``tsMs`` as required by the frontend
+    contract in design.md §"GET /api/scan/{jobId}/status".
+
+    Args:
+        job_id: UUID hex id returned by ``POST /api/scan/start``.
+        sinceSeq: Cursor from the previous poll; only events with
+            ``seq > sinceSeq`` are returned (Requirement 8.3).
+            Defaults to ``0`` so the first poll returns the full
+            retained log.
+        limit: Maximum number of events in the response (Requirement
+            8.4). Defaults to ``500``; the client keeps polling until
+            ``events.length < limit``.
+
+    Returns:
+        A mapping with keys ``jobId``, ``state``, ``currentPath``,
+        ``counts``, ``events``, ``nextSeq``, and ``error``. Event
+        entries carry ``seq``, ``tsMs``, ``kind``, ``path``, and
+        ``detail``.
+
+    Raises:
+        HTTPException: ``404`` when the job is not tracked, either
+            because the id was never registered or because its TTL
+            window has elapsed (Requirements 8.6, 11.3).
+    """
+    # Requirement 11.1-11.3: prune TTL-expired jobs opportunistically so
+    # a poll against an aged job returns 404 rather than stale state.
+    _scan_registry.prune_expired(int(time.time() * 1000))
+
+    snap = _scan_registry.snapshot(job_id, since_seq=sinceSeq, limit=limit)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="scan job not found")
+
+    state_value: str = (
+        snap.state.value if hasattr(snap.state, "value") else str(snap.state)
+    )
+    return {
+        "jobId": snap.job_id,
+        "state": state_value,
+        "currentPath": snap.current_path,
+        "counts": {
+            "seen": snap.counts.seen,
+            "considered": snap.counts.considered,
+            "imported": snap.counts.imported,
+            "skippedDuplicate": snap.counts.skipped_duplicate,
+            "skippedInvalid": snap.counts.skipped_invalid,
+            "errors": snap.counts.errors,
+        },
+        "events": [
+            {
+                "seq": ev.seq,
+                "tsMs": ev.ts_ms,
+                "kind": ev.kind.value if hasattr(ev.kind, "value") else str(ev.kind),
+                "path": ev.path,
+                "detail": ev.detail,
+            }
+            for ev in snap.events
+        ],
+        "nextSeq": snap.next_seq,
+        "error": snap.error,
+    }
+
+
+@app.post("/api/scan/{job_id}/cancel")
+def cancel_scan(job_id: str) -> Dict[str, Any]:
+    """Set the cancel flag on a scan job; idempotent per Requirement 9.2.
+
+    The flag flip is performed by :meth:`ScanJobRegistry.cancel`. The
+    worker observes the flag at loop boundaries (directory and
+    per-file) and transitions the job to
+    :attr:`~scan.registry.ScanState.CANCELLED` at the next boundary,
+    so the ``state`` returned here may still be ``PENDING`` or
+    ``RUNNING`` until the worker reads the flag.
+
+    Args:
+        job_id: UUID hex id returned by ``POST /api/scan/start``.
+
+    Returns:
+        ``{"ok": True, "state": "<current state>"}`` for known jobs,
+        where ``state`` is the live lifecycle state at the moment the
+        cancel request was processed.
+
+    Raises:
+        HTTPException: ``404`` when the job id is not tracked by the
+            registry (Requirement 9.3).
+    """
+    if not _scan_registry.cancel(job_id):
+        raise HTTPException(status_code=404, detail="scan job not found")
+    job = _scan_registry.get(job_id)
+    current_state: str = (
+        job.state.value if job is not None else ScanState.FAILED.value
+    )
+    return {"ok": True, "state": current_state}
 
 
 if __name__ == "__main__":

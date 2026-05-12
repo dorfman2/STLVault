@@ -10,6 +10,66 @@ if (localStorage.getItem("api-port-override")) {
   API_BASE_URL = url;
 }
 
+// --- SCAN TYPES ---
+
+export type ScanState =
+  | "PENDING"
+  | "RUNNING"
+  | "COMPLETED"
+  | "CANCELLED"
+  | "FAILED";
+
+export type ScanEventKind =
+  | "IMPORTED"
+  | "SKIPPED_DUPLICATE"
+  | "SKIPPED_INVALID"
+  | "ERROR"
+  | "PATH";
+
+export interface ScanEvent {
+  seq: number;
+  tsMs: number;
+  kind: ScanEventKind;
+  path: string;
+  detail: string | null;
+}
+
+export interface ScanCounts {
+  seen: number;
+  considered: number;
+  imported: number;
+  skippedDuplicate: number;
+  skippedInvalid: number;
+  errors: number;
+}
+
+export interface ScanStatus {
+  jobId: string;
+  state: ScanState;
+  currentPath: string | null;
+  counts: ScanCounts;
+  events: ScanEvent[];
+  nextSeq: number;
+  error: string | null;
+}
+
+/**
+ * Thrown when `startScan` receives a 409 Conflict because another scan is
+ * already PENDING or RUNNING. Carries the existing `jobId` so the caller can
+ * attach to the in-flight job instead of starting a new one.
+ */
+export class ScanConflictError extends Error {
+  readonly jobId: string;
+  readonly detail: string;
+
+  constructor(jobId: string, detail: string) {
+    super(detail || "A scan is already running");
+    this.name = "ScanConflictError";
+    this.jobId = jobId;
+    this.detail = detail;
+  }
+}
+
 // --- API SERVICE ---
 
 export const api = {
@@ -235,6 +295,64 @@ export const api = {
   getStorageStats: async (): Promise<StorageStats> => {
     const res = await fetch(`${API_BASE_URL}/storage-stats`);
     if (!res.ok) throw new Error("Failed to fetch storage stats");
+    return res.json();
+  },
+
+  // 16. START Scan
+  startScan: async (
+    targetParentFolderId: string | null,
+    subPath: string = "",
+  ): Promise<{ jobId: string; state: ScanState }> => {
+    const res = await fetch(`${API_BASE_URL}/scan/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetParentFolderId, subPath }),
+    });
+
+    if (res.status === 409) {
+      // Surface the existing jobId so the modal can attach to the active scan.
+      let payload: { detail?: string; jobId?: string } = {};
+      try {
+        payload = await res.json();
+      } catch {
+        // Response body was not JSON; fall through with empty payload.
+      }
+      throw new ScanConflictError(
+        payload.jobId ?? "",
+        payload.detail ?? "A scan is already running",
+      );
+    }
+
+    if (!res.ok) throw new Error("Failed to start scan");
+    return res.json();
+  },
+
+  // 17. GET Scan Status
+  getScanStatus: async (
+    jobId: string,
+    sinceSeq: number = 0,
+    limit: number = 500,
+  ): Promise<ScanStatus> => {
+    const params = new URLSearchParams({
+      sinceSeq: String(sinceSeq),
+      limit: String(limit),
+    });
+    const res = await fetch(
+      `${API_BASE_URL}/scan/${encodeURIComponent(jobId)}/status?${params}`,
+    );
+    if (!res.ok) throw new Error("Failed to fetch scan status");
+    return res.json();
+  },
+
+  // 18. CANCEL Scan
+  cancelScan: async (
+    jobId: string,
+  ): Promise<{ ok: boolean; state: ScanState }> => {
+    const res = await fetch(
+      `${API_BASE_URL}/scan/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST" },
+    );
+    if (!res.ok) throw new Error("Failed to cancel scan");
     return res.json();
   },
 };

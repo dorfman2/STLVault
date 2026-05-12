@@ -3,6 +3,7 @@ import {
   Check,
   ChevronLeft,
   EthernetPort,
+  FolderSearch,
   SettingsIcon,
   TicketIcon,
   Wrench,
@@ -12,6 +13,7 @@ import { bool } from "three/tsl";
 
 interface SettingsProps {
   onBack: () => void;
+  onOpenScanModal?: () => void;
 }
 
 type SlicerType = "orcaslicer" | "prusaslicer" | "bambu" | "cura";
@@ -28,7 +30,7 @@ const SLICERS: Record<SlicerType, SlicerConfig> = {
   cura: { name: "Cura", protocol: "cura://open?file=" },
 };
 
-const Settings: React.FC<SettingsProps> = ({ onBack }) => {
+const Settings: React.FC<SettingsProps> = ({ onBack, onOpenScanModal }) => {
   const [apiPortStatus, setApiPortStatus] = useState(false);
   // Initialize state directly from localStorage to prevent flash
   const [selectedSlicer, setSelectedSlicer] = useState<SlicerType>(() => {
@@ -185,6 +187,28 @@ const Settings: React.FC<SettingsProps> = ({ onBack }) => {
             </form>
           </div>
         </div>
+
+        {/* Library */}
+        {onOpenScanModal && (
+          <div className="mb-8">
+            <div className="flex items-center gap-2 mb-4">
+              <FolderSearch className="w-5 h-5 text-blue-400" />
+              <h3 className="text-lg font-semibold text-white">Library</h3>
+            </div>
+            <p className="text-sm text-slate-400 mb-4">
+              Scan the server's upload folder to import 3D models that have
+              been placed there out-of-band. Duplicates are skipped by content
+              hash.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenScanModal}
+              className="py-2 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors"
+            >
+              Scan Upload Folder
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

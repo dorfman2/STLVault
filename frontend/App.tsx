@@ -4,9 +4,11 @@ import ModelList from "./components/ModelList";
 import DetailPanel from "./components/DetailPanel";
 import Settings from "./components/Settings";
 import Navbar from "./components/Navbar";
+import ScanModal from "./components/ScanModal";
 import { STLModel, Folder, StorageStats, STLModelCollection } from "./types";
 import { generateThumbnail } from "./services/thumbnailGenerator";
-import { api } from "./services/api";
+import { api, ScanConflictError } from "./services/api";
+import type { ScanState, ScanStatus, ScanEvent } from "./services/api";
 import {
   FolderInput,
   Tags,
@@ -24,6 +26,13 @@ import Snackbar, { SnackbarCloseReason } from "@mui/material/Snackbar";
 import { ThemeProvider, createTheme } from "@mui/material/styles";
 import CssBaseline from "@mui/material/CssBaseline";
 import Alert from "@mui/material/Alert";
+
+const MAX_RENDERED_EVENTS = 2000;
+const TERMINAL_STATES: ReadonlySet<ScanState> = new Set<ScanState>([
+  "COMPLETED",
+  "CANCELLED",
+  "FAILED",
+]);
 
 const App = () => {
   const isDesktop = useMediaQuery("(min-width: 1024px)", true);
@@ -50,6 +59,11 @@ const App = () => {
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isMobileSidebarMounted, setIsMobileSidebarMounted] = useState(false);
   const [isMobileSidebarVisible, setIsMobileSidebarVisible] = useState(false);
+
+  // Scan Modal State
+  const [showScanModal, setShowScanModal] = useState(false);
+  const [scanJobId, setScanJobId] = useState<string | null>(null);
+  const [scanStatus, setScanStatus] = useState<ScanStatus | null>(null);
 
   // Bulk Action State
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -176,9 +190,117 @@ const App = () => {
     };
   }, [isMobileSidebarMounted]);
 
-  const selectedModel = models.find((m) => m.id === selectedModelId) || null;
+  // Scan status polling: runs while the modal is open with a job in a non-terminal state.
+  useEffect(() => {
+    if (!showScanModal || !scanJobId) return;
+    if (scanStatus && TERMINAL_STATES.has(scanStatus.state)) return;
 
-  const currentFolderName =
+    let cancelled = false;
+
+    const tick = async () => {
+      try {
+        const sinceSeq = scanStatus?.nextSeq ?? 0;
+        const next = await api.getScanStatus(scanJobId, sinceSeq, 500);
+        if (cancelled) return;
+
+        // Merge new events into the existing list, capping at MAX_RENDERED_EVENTS.
+        setScanStatus((prev) => {
+          const prevEvents: ScanEvent[] = prev?.events ?? [];
+          const nextEvents: ScanEvent[] = next.events ?? [];
+          const merged = prevEvents.concat(nextEvents);
+          const capped =
+            merged.length > MAX_RENDERED_EVENTS
+              ? merged.slice(-MAX_RENDERED_EVENTS)
+              : merged;
+          return { ...next, events: capped };
+        });
+
+        // On terminal state transition, refresh folders and models so new rows appear.
+        if (TERMINAL_STATES.has(next.state)) {
+          try {
+            const [freshFolders, freshModels] = await Promise.all([
+              api.getFolders(),
+              api.getModels("all"),
+            ]);
+            if (cancelled) return;
+            setFolders(freshFolders);
+            setModels(freshModels);
+          } catch (refreshError) {
+            console.error("Failed to refresh after scan completion", {
+              error:
+                refreshError instanceof Error
+                  ? refreshError.message
+                  : String(refreshError),
+              jobId: scanJobId,
+            });
+          }
+        }
+      } catch (pollError) {
+        // Transient poll error: log and continue polling on the next tick.
+        console.error("Scan status poll failed", {
+          error:
+            pollError instanceof Error
+              ? pollError.message
+              : String(pollError),
+          jobId: scanJobId,
+        });
+      }
+    };
+
+    // Kick off an immediate poll, then every second.
+    tick();
+    const intervalId = window.setInterval(tick, 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [showScanModal, scanJobId, scanStatus?.nextSeq, scanStatus?.state]);
+
+  const handleOpenScanModal = () => {
+    setShowScanModal(true);
+  };
+
+  const handleStartScan = async (
+    targetParentFolderId: string | null,
+    subPath: string,
+  ) => {
+    try {
+      const { jobId } = await api.startScan(targetParentFolderId, subPath);
+      setScanJobId(jobId);
+      setScanStatus(null);
+    } catch (error) {
+      if (error instanceof ScanConflictError) {
+        // Another scan is already running; attach to it.
+        setScanJobId(error.jobId);
+        setScanStatus(null);
+      } else {
+        console.error("Failed to start scan", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  };
+
+  const handleCancelScan = async () => {
+    if (!scanJobId) return;
+    try {
+      await api.cancelScan(scanJobId);
+    } catch (error) {
+      console.error("Failed to cancel scan", {
+        error: error instanceof Error ? error.message : String(error),
+        jobId: scanJobId,
+      });
+    }
+  };
+
+  const handleCloseScanModal = () => {
+    setShowScanModal(false);
+    setScanJobId(null);
+    setScanStatus(null);
+  };
+
+  const selectedModel = models.find((m) => m.id === selectedModelId) || null;  const currentFolderName =
     currentFolderId === "all"
       ? "All Models"
       : folders.find((f) => f.id === currentFolderId)?.name || "Folder";
@@ -643,7 +765,10 @@ const App = () => {
 
         {/* Settings View */}
         {showSettings ? (
-          <Settings onBack={() => setShowSettings(false)} />
+          <Settings
+            onBack={() => setShowSettings(false)}
+            onOpenScanModal={handleOpenScanModal}
+          />
         ) : (
           <>
             <main className="flex-1 flex overflow-hidden relative">
@@ -1280,6 +1405,15 @@ const App = () => {
             </main>
           </>
         )}
+        <ScanModal
+          isOpen={showScanModal}
+          jobId={scanJobId}
+          scanStatus={scanStatus}
+          folders={folders}
+          onStart={handleStartScan}
+          onCancel={handleCancelScan}
+          onClose={handleCloseScanModal}
+        />
         <Snackbar
           open={!port ? true : false}
           autoHideDuration={6000}
