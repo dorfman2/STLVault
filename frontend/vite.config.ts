@@ -14,7 +14,7 @@ export default defineConfig(({ mode }) => {
     base: "/",
     preview: {
       port: 5173,
-      allowedHosts: ["TERA_APP_URL"],
+      allowedHosts: ["glados", "glados.local", "localhost", "TERA_APP_URL"],
     },
     server: {
       port: 5173,
